@@ -1,6 +1,6 @@
 # BootCanvas
 
-> Local [Phase 5C ring buffer experiment](docs/ring.md), based on [Phase 5B](docs/pacing.md). Only compressed native 1440p GT04 is accepted. See [measurements and limitations](docs/phase5.md).
+> Local [Phase 5C.3 offline planning](docs/offline53.md). Earlier [Phase 5C](docs/ring.md) and [Phase 5B](docs/pacing.md) are references. Only compressed native 1440p GT04 is accepted. See [measurements and limitations](docs/phase5.md).
 
 **v0.1.0-alpha · Windows 11 x64 · C++17**
 
@@ -15,6 +15,7 @@ Use PowerShell from the repository root, the complete Zig 0.15.2 x64 distributio
 ```powershell
 ./scripts/build/Build.ps1 -Tests
 python -B examples/Pulse.py out/10.gt
+python -B tools/Optimize.py --reference out/10.gt out/10.bcp
 Start-Process ./out/BootLauncher.exe -ArgumentList --run -Wait -PassThru
 python -B tools/diagnostics/Decode.py out/GDI-Live.bin
 python -B tests/check.py
@@ -31,9 +32,11 @@ ffmpeg -i input.mp4 -vf "fps=10,scale=2560:1440" -frames:v 39 -pix_fmt bgr24 -f 
 python tools/converter/Pack.py out/custom.bgr out/custom.gt
 ```
 
-Scaling stretches other aspect ratios. Keep the sample separately and place the selected file beside the two executables as `10.gt`. The converter refuses existing outputs. Discard partial files after errors. Use only trusted media you have rights to distribute.
+Scaling stretches other aspect ratios. Keep the sample separately and place the selected file beside the two executables as `10.gt` with its corresponding `10.bcp`. The converter refuses existing outputs. Discard partial files after errors. Use only trusted media you have rights to distribute.
 
-## Portable deployment and recovery
+## Historical portable deployment and recovery
+
+The following alpha scripts omit the required 10.bcp sidecar. Do not deploy this experimental branch with these scripts.
 
 Build and preview first. Use a private, writable folder. Keep a known-good portable copy with its manifest before changing assets. Both scripts accept -WhatIf and require a new destination.
 

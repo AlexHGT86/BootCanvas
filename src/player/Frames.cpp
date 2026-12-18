@@ -57,7 +57,7 @@ void openLive(){
  }
  CloseHandle(f);
  if(live==&fallback){line("live_mapping_failed",1);return;}
- live->version=9;
+ live->version=10;
  live->pid=GetCurrentProcessId();
  live->ready=us();
  live->overhead=live->ready-t;
@@ -108,87 +108,35 @@ int play(HWND w,const wchar_t* name,DWORD fps){
  live->openEnd=us();
  if(f==INVALID_HANDLE_VALUE)return 13;
  stream.file=f;
-#ifdef SIMULATE_IO
- stream.mode=option(L"BC_MODE",0);
- stream.cap=option(L"BC_CAP",32);
- stream.minimum=option(L"BC_MIN",4);
- stream.profile=option(L"BC_SIM",0);
- stream.priority=option(L"BC_PRIORITY",0);
- stream.worker=option(L"BC_WORKER",0);
- stream.ioBoost=option(L"BC_IOBOOST",0);
- stream.observe=option(L"BC_MB",4);
- stream.reserve=option(L"BC_RESERVE",stream.mode==3?10:20);
- stream.margin=option(L"BC_MARGIN",stream.mode==3?150:750);
- if(stream.profile==8&&(!stream.mode||!stream.loadReplay()))return 2;
-#else
- // Isolated sign-in candidate. The simulator alone reads environment options.
- stream.mode=1;stream.cap=32;stream.minimum=14;
- stream.observe=4;stream.reserve=10;stream.margin=150;
-#endif
- if(stream.priority>2||stream.worker>1||stream.ioBoost>1||
-    !stream.observe||stream.observe>128||stream.reserve>100||stream.margin>5000||
-    stream.mode>3||stream.profile>8||!stream.cap||stream.cap>39||
-    !stream.minimum||stream.minimum>stream.cap)return 2;
- stream.configure();
  stream.stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);
  if(!stream.stop)return 15;
- live->metrics.mode=stream.mode;
- live->metrics.capacity=stream.cap;
- live->metrics.minimum=stream.minimum;
- live->metrics.profile=stream.profile;
  line("opened_10.gt",1);
  LARGE_INTEGER size;
  live->preloadStart=live->headerStart=us();
  constexpr DWORD MaxBytes=1024+39*2*N;
  if(!GetFileSizeEx(f,&size)||size.QuadPart<1024||size.QuadPart>MaxBytes)return 14;
  DWORD length=DWORD(size.QuadPart);
- BYTE* image=(BYTE*)VirtualAlloc(nullptr,stream.mode?1024:length,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
- if(!image)return 15;
- // Keep the file cursor sequential. Pump window messages between bounded reads.
- DWORD loaded=0;
- while(loaded<length){
-  if(!until(0))return 5;
-  constexpr DWORD Chunk=4*1024*1024;
-  DWORD request=loaded?length-loaded:1024;
-  if(request>Chunk)request=Chunk;
-  DWORD got=0;
-  volatile Sample& chunk=live->metrics.sample[live->reads];
-  if(!stream.mode)chunk.begin=us();
-  live->reads++;
-  if(!ReadFile(f,image+loaded,request,&got,nullptr)||got!=request)return 14;
-  if(!stream.mode){
-   if(loaded&&!stream.delay(got,chunk.begin,loaded-1024,0))return 5;
-   chunk.end=us();chunk.bytes=got;
-  }
-  loaded+=got;
-  live->loaded=loaded;
-  if(loaded==1024){
-   const Header& header=*reinterpret_cast<const Header*>(image);
-   if(header.magic!=0x34305447||header.fps!=10||fps!=10||
-      header.count!=40||header.slots!=39)return 14;
-   DWORD offset=1024;
-   for(DWORD i=1;i<40;i++){
-    Block e=header.block[i];
-    if(e.offset!=offset||!e.len||e.len>2*N||e.len>length-offset||
-       e.raw!=N||e.packed!=1)return 14;
-    offset+=e.len;
-   }
-   if(offset!=length)return 14;
-   live->headerEnd=us();
-   if(stream.mode){
-    stream.header=&header;
-    int rc=stream.launch();
-    if(rc)return rc;
-    break;
-   }
-  }
- }
- if(!stream.mode){
-  CloseHandle(f);stream.file=nullptr;
-  live->metrics.initial=39;live->metrics.initialBytes=length-1024;
-  live->metrics.gate=live->preloadEnd=us();
- }
+ alignas(Header) static BYTE image[1024];
+ if(!stream.read(image,sizeof image))return 14;
  const Header& header=*reinterpret_cast<const Header*>(image);
+ if(header.magic!=0x34305447||header.fps!=fps||fps!=10||
+    header.count!=40||header.slots!=39)return 14;
+ DWORD offset=1024;
+ for(DWORD i=1;i<header.count;i++){
+  Block e=header.block[i];
+  if(e.offset!=offset||!e.len||e.len>2*N||e.len>length-offset||
+     e.raw!=N||e.packed!=1)return 14;
+  offset+=e.len;
+ }
+ if(offset!=length)return 14;
+ stream.header=&header;
+ if(!stream.configure(length-1024))return 20;
+#ifdef SIMULATE_IO
+ if(!stream.simulation())return 2;
+#endif
+ live->headerEnd=us();
+ int launched=stream.launch();
+ if(launched)return launched;
  HANDLE decoder=nullptr;
  if(!CreateDecompressor(4,nullptr,&decoder))return 18;
  auto pool=(BYTE*)VirtualAlloc(nullptr,N*2,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
@@ -198,7 +146,7 @@ int play(HWND w,const wchar_t* name,DWORD fps){
  // High-resolution auto-reset timer. Fall back to a normal message wait.
  timer=CreateWaitableTimerExW(nullptr,nullptr,2,TIMER_MODIFY_STATE|SYNCHRONIZE);
  const DWORD period=1000000/fps;
- DWORD due=live->rows[0].actual+period;
+ DWORD due=live->metrics.gate;
  ULONGLONG cpuStart=0;
  for(DWORD i=1;i<header.count;i++){
   volatile Row& r=live->rows[i];
@@ -211,18 +159,18 @@ int play(HWND w,const wchar_t* name,DWORD fps){
   {
    SIZE_T n=0;
    volatile Sample& sample=live->metrics.sample[i];
-   BYTE* source=image;
-   if(stream.mode){
+   BYTE* source;
+   {
     sample.need=us();
     int rc=stream.wait(stream.ready[i]);
     if(rc)return rc;
     sample.acquired=us();
-    source=stream.slots[stream.slot(i)];
-   }else source+=block.offset;
+    source=stream.input(block);
+   }
    r.decodeStart=us();
    BOOL success=Decompress(decoder,source,block.len,next,block.raw,&n);
    r.decodeEnd=us();
-   if(stream.mode){
+   {
     sample.release=us();
     SetEvent(stream.released[i]);
    }
@@ -263,7 +211,7 @@ int play(HWND w,const wchar_t* name,DWORD fps){
   r.completed=1;
   if(i==header.count-1)line("last_frame",i);
  }
- DWORD end=live->rows[39].actual+period;
+ DWORD end=live->rows[header.count-1].actual+period;
 
  live->finalWait=us();
  bool finished=until(end);

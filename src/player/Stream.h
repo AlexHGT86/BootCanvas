@@ -1,159 +1,123 @@
-DWORD option(const wchar_t* name,DWORD fallback){
- wchar_t buf[8];
- DWORD n=GetEnvironmentVariableW(name,buf,8);
- if(!n)return fallback;
- if(n>=8)return MAXDWORD;
- DWORD v=0;
- for(DWORD i=0;i<n;++i){
-  if(buf[i]<L'0'||buf[i]>L'9')return MAXDWORD;
-  v=v*10+buf[i]-L'0';
- }
- return v;
-}
-
+// The compressed ring uses monotonically increasing byte positions. A frame
+// remains owned by the consumer until decompression has finished.
+struct Plan {
+ DWORD magic,indexCRC,fps,width,height,start,budget,full,metaSize,metaCRC,recordCRC;
+};
 struct Stream {
  HANDLE file,stop,gate,thread,ready[40],released[40];
  const Header* header;
- BYTE* slots[40];
- DWORD cap,minimum,profile,mode;
- DWORD priority,worker,ioBoost,observe,reserve,margin;
- void configure(){
-  auto& m=live->metrics;
-  m.observeMB=observe;m.reservePct=reserve;m.marginMs=margin;
-  m.ioBoostRequested=ioBoost;
-  // Win32 FILE_IO_PRIORITY_HINT_INFO has no above-normal hint.
-  m.ioBoostError=ioBoost?ERROR_NOT_SUPPORTED:0;
-  DWORD c=priority==2?HIGH_PRIORITY_CLASS:priority?ABOVE_NORMAL_PRIORITY_CLASS:NORMAL_PRIORITY_CLASS;
-  m.requestedClass=c;
-  if(!SetPriorityClass(GetCurrentProcess(),c))m.classError=GetLastError();
-  m.actualClass=GetPriorityClass(GetCurrentProcess());
-  if(!m.actualClass&&!m.classError)m.classError=GetLastError();
-  m.workerRequest=worker;
+ BYTE *ring,*scratch;
+ DWORD capacity,scratchSize;
+ Plan plan;
+ BYTE meta[32768];
+ bool readExact(HANDLE f,void* p,DWORD n){
+  DWORD got=0;
+  return ReadFile(f,p,n,&got,nullptr)&&got==n;
+ }
+ bool configure(DWORD payload){
+  HANDLE f=CreateFileW(L"10.bcp",GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+  if(f==INVALID_HANDLE_VALUE)return false;
+  LARGE_INTEGER size;
+  bool valid=GetFileSizeEx(f,&size)&&readExact(f,&plan,sizeof plan)
+   &&plan.magic==0x31504342&&plan.indexCRC==RtlComputeCrc32(0,header,1024)
+   &&plan.fps==header->fps&&plan.width==W&&plan.height==H
+   &&plan.recordCRC==RtlComputeCrc32(0,&plan,sizeof plan-4)
+   &&plan.metaSize&&plan.metaSize<=sizeof meta&&size.QuadPart==sizeof plan+plan.metaSize
+   &&readExact(f,meta,plan.metaSize)&&plan.metaCRC==RtlComputeCrc32(0,meta,plan.metaSize);
+  CloseHandle(f);
+  if(!valid||plan.full>1||!plan.start||plan.start>payload||plan.start>plan.budget||
+     plan.budget>512u*1024*1024||bool(plan.full)!=(plan.start==payload))return false;
+  capacity=plan.budget<payload?plan.budget:payload;
+  bool aligned=false;
+  for(DWORD i=1;i<header->count;i++){
+   Block b=header->block[i];
+   if(b.len>capacity)return false;
+   if(b.offset-1024+b.len==plan.start)aligned=true;
+   if(b.offset-1024>=payload)return false;
+   if((b.offset-1024)%capacity+b.len>capacity&&scratchSize<b.len)scratchSize=b.len;
+  }
+  if(!aligned)return false;
+  live->metrics.mode=plan.full?5:4;
+  live->metrics.capacity=capacity;
+  live->metrics.minimum=plan.start;
+  return true;
  }
 #ifdef SIMULATE_IO
- DWORD replay[39];
- bool loadReplay(){
+ DWORD delayUs[39];
+ bool simulation(){
   HANDLE f=CreateFileW(L"delay.bin",GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
   if(f==INVALID_HANDLE_VALUE)return false;
-  DWORD got=0;
-  BOOL ok=ReadFile(f,replay,sizeof replay,&got,nullptr);
+  bool ok=readExact(f,delayUs,(header->count-1)*sizeof(DWORD));
   CloseHandle(f);
-  if(!ok||got!=sizeof replay)return false;
-  for(DWORD t:replay)if(t>19000000)return false;
-  return true;
+  for(auto t:delayUs)if(t>19000000)return false;
+  live->metrics.profile=8;
+  return ok;
+ }
+ bool delay(DWORD i,DWORD begin,HANDLE clock){
+  DWORD elapsed=us()-begin;
+  if(delayUs[i-1]<=elapsed)return true;
+  LARGE_INTEGER due;
+  due.QuadPart=-10LL*(delayUs[i-1]-elapsed);
+  HANDLE events[]={stop,clock};
+  return SetWaitableTimer(clock,&due,0,nullptr,nullptr,FALSE)&&
+    WaitForMultipleObjects(2,events,FALSE,INFINITE)==WAIT_OBJECT_0+1;
  }
 #endif
- DWORD slot(DWORD i)const{return (i-1)%cap;}
- bool cancelled(){return WaitForSingleObject(stop,0)!=WAIT_TIMEOUT;}
- bool delay(DWORD bytes,DWORD start,DWORD offset,DWORD index){
+ BYTE* input(Block b){
+  DWORD pos=(b.offset-1024)%capacity;
+  if(pos+b.len<=capacity)return ring+pos;
+  DWORD tail=capacity-pos;
+  for(DWORD j=0;j<tail;j++)scratch[j]=ring[pos+j];
+  for(DWORD j=tail;j<b.len;j++)scratch[j]=ring[j-tail];
+  return scratch;
+ }
+ bool read(BYTE* p,DWORD n){
+  live->reads++;
+  if(!readExact(file,p,n))return false;
+  live->loaded+=n;
+  return true;
+ }
+ int produce(){
 #ifdef SIMULATE_IO
-  if(profile){
-   DWORD target=0;
-   // Integrate a piecewise rate over byte ranges, independent of read granularity.
-   for(DWORD pos=offset;pos<offset+bytes;){
-    DWORD boundary=(pos/8000000+1)*8000000;
-    DWORD next=boundary<offset+bytes?boundary:offset+bytes;
-    DWORD rate=profile==1?10:profile==2?32:profile==4?
-       ((pos/8000000)%3==1?10:40):40;
-    target+=(next-pos)/rate;
-    pos=next;
-   }
-   if(profile==5&&offset<64000000&&offset+bytes>=64000000)target+=650000;
-   if(profile==6&&offset<96000000&&offset+bytes>=96000000)target+=650000;
-   if(profile==7)return WaitForSingleObject(stop,30000)==WAIT_TIMEOUT;
-   if(profile==8)target=replay[index-1];
-   DWORD elapsed=us()-start;
-   if(target>elapsed&&WaitForSingleObject(stop,(target-elapsed+999)/1000)!=WAIT_TIMEOUT)return false;
-  }
+  HANDLE clock=CreateWaitableTimerExW(nullptr,nullptr,2,TIMER_MODIFY_STATE|SYNCHRONIZE);
+  if(!clock)return 15;
 #endif
-  return true;
- }
- bool safe(DWORD i,DWORD bytes,DWORD elapsed,DWORD worst){
-  if(i==39)return true;
-  if(i<minimum)return false;
-  if(mode==1)return true; // Fixed threshold control.
-  if(bytes<observe*1000000)return false;
-  if(mode==3){
-   // Shortest trailing suffix covering the requested observation size.
-   // A slow read leaves the estimate after enough new bytes arrive.
-   DWORD first=i;
-   bytes=header->block[i].len;
-   while(first>1&&bytes<observe*1000000)bytes+=header->block[--first].len;
-   elapsed=live->metrics.sample[i].end-live->metrics.sample[first].begin;
-   worst=0;
-  }
-  // Conservative us/MB over the full prefix and slowest >=4 MB window.
-  // This includes scheduling delay without extrapolating one tiny frame.
-  ULONGLONG cost=ULONGLONG(elapsed)*1000000/bytes;
-  if(cost<worst)cost=worst;
-  if(cost<1000)cost=1000;
-  live->metrics.estimateUsPerMB=DWORD(cost);
-  // Check every future deadline against cumulative compressed demand.
-  DWORD pending=0;
-  for(DWORD j=i+1;j<=39;++j){
-   pending+=header->block[j].len;
-   if(cost*pending/1000000*(100+reserve)/100+margin*1000>(j-1)*100000)return false;
-  }
-  return true;
- }
- DWORD produce(){
-  HANDLE self=GetCurrentThread();
-  auto& m=live->metrics;
-  if(!SetThreadPriority(self,worker?THREAD_PRIORITY_ABOVE_NORMAL:THREAD_PRIORITY_NORMAL))
-   m.workerError=GetLastError();
-  m.workerActual=GetThreadPriority(self);
-  if(m.workerActual==THREAD_PRIORITY_ERROR_RETURN&&!m.workerError)m.workerError=GetLastError();
-  DWORD bytes=0,worst=0,originUs=us(),windowStart=originUs,windowBytes=0;
-  bool started=false;
-  for(DWORD i=1;i<=39;++i){
+  DWORD next=1,consumed=0,written=0;
+  for(DWORD i=1;i<header->count;i++){
    volatile Sample& s=live->metrics.sample[i];
-   DWORD t=us();
-   if(i>cap){
-    HANDLE waits[]={stop,released[i-cap]};
-    if(WaitForMultipleObjects(2,waits,FALSE,INFINITE)!=WAIT_OBJECT_0+1)return 5;
-    s.blocked=us()-t;
+   DWORD remaining=header->block[i].len;
+   while(remaining){
+    if(WaitForSingleObject(stop,0)==WAIT_OBJECT_0)return 5;
+    while(written-consumed==capacity){
+     DWORD t=us();
+     HANDLE events[]={stop,released[next]};
+     if(WaitForMultipleObjects(2,events,FALSE,INFINITE)!=WAIT_OBJECT_0+1)return 5;
+     s.blocked+=us()-t;
+     consumed+=header->block[next++].len;
+    }
+    DWORD pos=written%capacity,n=capacity-(written-consumed);
+    if(n>capacity-pos)n=capacity-pos;
+    if(n>remaining)n=remaining;
+    if(!s.begin)s.begin=us();
+    if(!read(ring+pos,n))return 14;
+    written+=n;remaining-=n;
    }
-   if(cancelled())return 5;
-   BYTE*& dst=slots[slot(i)];
-   if(!dst){
-    DWORD limit=header->block[i].len;
-    for(DWORD j=i+cap;j<40;j+=cap)
-     if(header->block[j].len>limit)limit=header->block[j].len;
-    dst=(BYTE*)VirtualAlloc(nullptr,limit,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
-   }
-   if(!dst)return 15;
-   DWORD n=header->block[i].len,got=0;
-   s.begin=us();
-   live->reads++;
-   if(!ReadFile(file,dst,n,&got,nullptr)||got!=n)return 14;
-   if(!delay(n,s.begin,bytes,i))return 5;
-   s.end=us();s.bytes=n;
-   bytes+=n;
-   live->loaded=1024+bytes;
-   windowBytes+=n;
-   if(windowBytes>=observe*1000000){
-    DWORD cost=DWORD(ULONGLONG(s.end-windowStart)*1000000/windowBytes);
-    if(cost>worst)worst=cost;
-    windowBytes=0;
-    windowStart=s.end;
-   }
+#ifdef SIMULATE_IO
+   if(!delay(i,s.begin,clock))return 5;
+#endif
+   s.end=us();s.bytes=header->block[i].len;
    s.ready=us();
    SetEvent(ready[i]);
-   if(!started){
-    if(safe(i,bytes,us()-originUs,worst)){
-     if(!live->metrics.fallback)live->metrics.decisionUs=us();
-     started=true;
-     live->metrics.initial=i;
-     live->metrics.initialBytes=bytes;
-     live->metrics.gate=live->preloadEnd=us();
-     SetEvent(gate);
-    }else if(i==cap){
-     // No wrap has happened. Preserve the prefix and switch to full storage.
-     live->metrics.decisionUs=us();
-     cap=39;live->metrics.fallback=1;minimum=39;
-    }
+   if(written==plan.start){
+    live->metrics.initial=i;
+    live->metrics.initialBytes=written;
+    live->metrics.decisionUs=live->metrics.gate=live->preloadEnd=us();
+    SetEvent(gate);
    }
   }
+#ifdef SIMULATE_IO
+  CloseHandle(clock);
+#endif
   return 0;
  }
  static DWORD WINAPI entry(void* p){return ((Stream*)p)->produce();}
@@ -172,6 +136,9 @@ struct Stream {
   }
  }
  int launch(){
+  ring=(BYTE*)VirtualAlloc(nullptr,capacity,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+  if(scratchSize)scratch=(BYTE*)VirtualAlloc(nullptr,scratchSize,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+  if(!ring||(scratchSize&&!scratch))return 15;
   gate=CreateEventW(nullptr,TRUE,FALSE,nullptr);
   if(!gate)return 15;
   for(int i=1;i<=39;++i){

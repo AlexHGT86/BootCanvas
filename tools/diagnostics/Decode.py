@@ -21,7 +21,7 @@ def decode(path):
     if not header['returned']:header['result']=''
     if not header['exiting']:header['exitCode']=''
     version,start,end,total,reads,peak=struct.unpack_from('<6I',buf,3904)
-    if version in (5,6,7,8,9):
+    if version in (5,6,7,8,9,10):
         header.update(loadedBytes=total,readCalls=reads,peakKiB=peak or '')
         if end>start:
             header.update(preloadUs=end-start,MBps=round(total/(end-start),3))
@@ -37,10 +37,10 @@ def decode(path):
             header.update(meanUs=statistics.mean(gaps),minUs=gaps[0],maxUs=gaps[-1],
                           stdUs=statistics.pstdev(gaps),p95Us=gaps[math.ceil(.95*len(gaps))-1],
                           p99Us=gaps[-1],lateFrames=sum(r['late']>8000 for r in rows[1:]))
-            if version in (6,7,8,9):
+            if version in (6,7,8,9,10):
                 cpu=struct.unpack_from('<I',buf,3928)[0]
                 header.update(cpuUs=cpu,cpuPercentOneCore=round(cpu*100/duration,3))
-    if version in (7,8,9):
+    if version in (7,8,9,10):
         capacity,minimum,initial,initialBytes,gate,profile,fallback,mode=struct.unpack_from('<8I',buf,3932)
         header.update(capacity=capacity,minimum=minimum,initialFrames=initial,initialBytes=initialBytes,
                       gateUs=gate,profile=profile,fallback=fallback,mode=mode)
@@ -53,6 +53,9 @@ def decode(path):
         if version==9:
             keys='requestedClass actualClass classError workerRequest workerActual workerError observeMB reservePct marginMs ioBoostRequested ioBoostError'
             header.update(zip(keys.split(),struct.unpack_from('<11I',buf,3964+208*32+8)))
+        if version==10:
+            header['capacityBytes']=header.pop('capacity')
+            header['startBytes']=header.pop('minimum')
         samples=[]
         events=[]
         for i in range(208 if version>=8 else 40):
