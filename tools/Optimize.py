@@ -5,12 +5,15 @@ import csv,hashlib,itertools,json,statistics,struct,sys,zlib
 def inspect(path):
     with path.open('rb') as f:
         header=f.read(1024)
-    if len(header)!=1024:raise ValueError('incomplete GT04 header')
+        if header[:4]==b'GT05':
+            header+=f.read(3072)
+            if len(header)!=4096:raise ValueError('short GT05')
+    if len(header)<1024:raise ValueError('incomplete GT04 header')
     magic,fps,count,slots=struct.unpack_from('<4I',header)
-    if magic!=0x34305447 or not 1<=fps<=1000 or count!=slots+1 or not 2<=slots<=49:
+    if magic not in (0x34305447,0x35305447) or not 1<=fps<=30 or count!=slots+1 or not 2<=slots<=(120 if len(header)==4096 else 49):
         raise ValueError('GT04 header')
     sizes=[]
-    pos=1024
+    pos=len(header)
     for i in range(1,count):
         offset,n,raw,crc,packed=struct.unpack_from('<5I',header,16+20*i)
         if offset!=pos or not 0<n<=2*raw or raw!=2560*1440*3 or packed!=1:
@@ -125,9 +128,23 @@ def scenarios(sizes,archive,raw):
         if rates:cases['legacy-raw-extrapolated']=[round(s*rates[min(i,len(rates)-1)]) for i,s in enumerate(sizes)]
     return cases,measured
 
-def optimize(path,dest,archive=None,raw=None,workfile=None):
+def optimize(path,dest,archive=None,raw=None,workfile=None,reference=None):
     header,fps,sizes=inspect(path)
     cases,measured=scenarios(sizes,archive,raw)
+    if reference:
+        if fps!=10 or archive or workfile or raw:
+            raise ValueError('Use baseline traces only with the original 10 fps container')
+        settings=json.loads((reference/'baseline.json').read_text())
+        with path.open('rb') as f:
+            if hashlib.file_digest(f,'sha256').hexdigest()!=settings['files']['10.gt']:
+                raise ValueError('Reference container mismatch')
+        for j,mark in enumerate(sorted(reference.glob('Login-*/verified')),1):
+            with (mark.parent/'GDI-Live.io.csv').open() as f:
+                reads=list(csv.DictReader(f))
+            if [int(r['bytes']) for r in reads]!=sizes:raise ValueError('Reference sizes')
+            cases['D1-10-'+str(j)]=[int(r['endUs'])-int(r['beginUs']) for r in reads]
+            with (mark.parent/'GDI-Live.frames.csv').open() as f:
+                measured.append([[int(r[k+'Duration']) for k in ('decode','crc','draw')] for r in list(csv.DictReader(f))[1:]])
     if workfile:
         with workfile.open() as f:
             measured=[[[int(x[k+'Duration']) for k in ('decode','crc','draw')] for x in list(csv.DictReader(f))[1:]]]

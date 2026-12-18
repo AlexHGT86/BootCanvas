@@ -9,7 +9,7 @@ constexpr DWORD M=1920*1080*3;
 constexpr int W=2560,H=1440,N=W*H*3;
 
 struct Block {DWORD offset,len,raw,crc,packed;};
-struct Header {DWORD magic,fps,count,slots; Block block[40];};
+struct Header {DWORD magic,fps,count,slots; Block block[121];};
 BITMAPINFO bmi;
 WNDCLASSW wc;
 RECT bounds;
@@ -34,11 +34,12 @@ struct Metrics {
 struct Live {
  DWORD pid, ready, openStart, openEnd, headerStart, headerEnd, finalWait,
        waitDone, returned, result, destroyStart, destroyEnd, summary, exiting, exitCode, overhead;
- Row rows[60];
+ Row rows[128];
  DWORD version, preloadStart, preloadEnd, loaded, reads, peakKiB, cpuUs;
  Metrics metrics;
+ DWORD fps,count,indexBytes;
 };
-static_assert(sizeof(Live)<=12288,"trace size");
+static_assert(sizeof(Live)==15036,"trace size");
 Live fallback;
 volatile Live* live=&fallback;
 DWORD us(){
@@ -49,15 +50,15 @@ void openLive(){
  DWORD t=us();
  HANDLE f=CreateFileW(L"GDI-Live.bin",GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
  if(f==INVALID_HANDLE_VALUE){line("live_error",GetLastError());return;}
- HANDLE m=CreateFileMappingW(f,nullptr,PAGE_READWRITE,0,12288,nullptr);
+ HANDLE m=CreateFileMappingW(f,nullptr,PAGE_READWRITE,0,16384,nullptr);
  if(m){
-  void *p=MapViewOfFile(m,FILE_MAP_WRITE,0,0,12288);
+  void *p=MapViewOfFile(m,FILE_MAP_WRITE,0,0,16384);
   if(p)live=(volatile Live*)p;
   CloseHandle(m);
  }
  CloseHandle(f);
  if(live==&fallback){line("live_mapping_failed",1);return;}
- live->version=10;
+ live->version=11;
  live->pid=GetCurrentProcessId();
  live->ready=us();
  live->overhead=live->ready-t;
@@ -113,15 +114,23 @@ int play(HWND w,const wchar_t* name,DWORD fps){
  line("opened_10.gt",1);
  LARGE_INTEGER size;
  live->preloadStart=live->headerStart=us();
- constexpr DWORD MaxBytes=1024+39*2*N;
+ constexpr DWORD MaxBytes=4096u+120u*2*N;
  if(!GetFileSizeEx(f,&size)||size.QuadPart<1024||size.QuadPart>MaxBytes)return 14;
  DWORD length=DWORD(size.QuadPart);
- alignas(Header) static BYTE image[1024];
- if(!stream.read(image,sizeof image))return 14;
+ alignas(Header) static BYTE image[4096];
+ if(!stream.read(image,1024))return 14;
  const Header& header=*reinterpret_cast<const Header*>(image);
- if(header.magic!=0x34305447||header.fps!=fps||fps!=10||
-    header.count!=40||header.slots!=39)return 14;
- DWORD offset=1024;
+ if(header.magic==0x34305447){
+  if(header.fps!=10||header.count!=40||header.slots!=39)return 14;
+  stream.indexBytes=1024;
+ }else if(header.magic==0x35305447){
+  if(!header.fps||header.fps>30||header.count<3||header.count>121||
+     header.slots!=header.count-1||!stream.read(image+1024,3072))return 14;
+  stream.indexBytes=4096;
+ }else return 14;
+ fps=header.fps;
+ live->fps=fps;live->count=header.count;live->indexBytes=stream.indexBytes;
+ DWORD offset=stream.indexBytes;
  for(DWORD i=1;i<header.count;i++){
   Block e=header.block[i];
   if(e.offset!=offset||!e.len||e.len>2*N||e.len>length-offset||
@@ -130,7 +139,7 @@ int play(HWND w,const wchar_t* name,DWORD fps){
  }
  if(offset!=length)return 14;
  stream.header=&header;
- if(!stream.configure(length-1024))return 20;
+ if(!stream.configure(length-stream.indexBytes))return 20;
 #ifdef SIMULATE_IO
  if(!stream.simulation())return 2;
 #endif

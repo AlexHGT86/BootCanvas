@@ -4,10 +4,10 @@ struct Plan {
  DWORD magic,indexCRC,fps,width,height,start,budget,full,metaSize,metaCRC,recordCRC;
 };
 struct Stream {
- HANDLE file,stop,gate,thread,ready[40],released[40];
+ HANDLE file,stop,gate,thread,ready[121],released[121];
  const Header* header;
  BYTE *ring,*scratch;
- DWORD capacity,scratchSize;
+ DWORD indexBytes,capacity,scratchSize;
  Plan plan;
  BYTE meta[32768];
  bool readExact(HANDLE f,void* p,DWORD n){
@@ -19,7 +19,7 @@ struct Stream {
   if(f==INVALID_HANDLE_VALUE)return false;
   LARGE_INTEGER size;
   bool valid=GetFileSizeEx(f,&size)&&readExact(f,&plan,sizeof plan)
-   &&plan.magic==0x31504342&&plan.indexCRC==RtlComputeCrc32(0,header,1024)
+   &&plan.magic==0x31504342&&plan.indexCRC==RtlComputeCrc32(0,header,indexBytes)
    &&plan.fps==header->fps&&plan.width==W&&plan.height==H
    &&plan.recordCRC==RtlComputeCrc32(0,&plan,sizeof plan-4)
    &&plan.metaSize&&plan.metaSize<=sizeof meta&&size.QuadPart==sizeof plan+plan.metaSize
@@ -32,9 +32,9 @@ struct Stream {
   for(DWORD i=1;i<header->count;i++){
    Block b=header->block[i];
    if(b.len>capacity)return false;
-   if(b.offset-1024+b.len==plan.start)aligned=true;
-   if(b.offset-1024>=payload)return false;
-   if((b.offset-1024)%capacity+b.len>capacity&&scratchSize<b.len)scratchSize=b.len;
+   if(b.offset-indexBytes+b.len==plan.start)aligned=true;
+   if(b.offset-indexBytes>=payload)return false;
+   if((b.offset-indexBytes)%capacity+b.len>capacity&&scratchSize<b.len)scratchSize=b.len;
   }
   if(!aligned)return false;
   live->metrics.mode=plan.full?5:4;
@@ -43,7 +43,7 @@ struct Stream {
   return true;
  }
 #ifdef SIMULATE_IO
- DWORD delayUs[39];
+ DWORD delayUs[120];
  bool simulation(){
   HANDLE f=CreateFileW(L"delay.bin",GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
   if(f==INVALID_HANDLE_VALUE)return false;
@@ -64,7 +64,7 @@ struct Stream {
  }
 #endif
  BYTE* input(Block b){
-  DWORD pos=(b.offset-1024)%capacity;
+  DWORD pos=(b.offset-indexBytes)%capacity;
   if(pos+b.len<=capacity)return ring+pos;
   DWORD tail=capacity-pos;
   for(DWORD j=0;j<tail;j++)scratch[j]=ring[pos+j];
@@ -141,7 +141,7 @@ struct Stream {
   if(!ring||(scratchSize&&!scratch))return 15;
   gate=CreateEventW(nullptr,TRUE,FALSE,nullptr);
   if(!gate)return 15;
-  for(int i=1;i<=39;++i){
+  for(int i=1;i<121;++i){
    ready[i]=CreateEventW(nullptr,TRUE,FALSE,nullptr);
    released[i]=CreateEventW(nullptr,TRUE,FALSE,nullptr);
    if(!ready[i]||!released[i])return 15;
@@ -159,7 +159,7 @@ struct Stream {
   if(file&&file!=INVALID_HANDLE_VALUE)CloseHandle(file);
   if(stop)CloseHandle(stop);
   if(gate)CloseHandle(gate);
-  for(int i=1;i<=39;++i){
+  for(int i=1;i<121;++i){
    if(ready[i])CloseHandle(ready[i]);
    if(released[i])CloseHandle(released[i]);
   }
