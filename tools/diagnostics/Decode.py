@@ -21,7 +21,7 @@ def decode(path):
     if not header['returned']:header['result']=''
     if not header['exiting']:header['exitCode']=''
     version,start,end,total,reads,peak=struct.unpack_from('<6I',buf,3904)
-    if version in (5,6,7,8):
+    if version in (5,6,7,8,9):
         header.update(loadedBytes=total,readCalls=reads,peakKiB=peak or '')
         if end>start:
             header.update(preloadUs=end-start,MBps=round(total/(end-start),3))
@@ -37,22 +37,25 @@ def decode(path):
             header.update(meanUs=statistics.mean(gaps),minUs=gaps[0],maxUs=gaps[-1],
                           stdUs=statistics.pstdev(gaps),p95Us=gaps[math.ceil(.95*len(gaps))-1],
                           p99Us=gaps[-1],lateFrames=sum(r['late']>8000 for r in rows[1:]))
-            if version in (6,7,8):
+            if version in (6,7,8,9):
                 cpu=struct.unpack_from('<I',buf,3928)[0]
                 header.update(cpuUs=cpu,cpuPercentOneCore=round(cpu*100/duration,3))
-    if version in (7,8):
+    if version in (7,8,9):
         capacity,minimum,initial,initialBytes,gate,profile,fallback,mode=struct.unpack_from('<8I',buf,3932)
         header.update(capacity=capacity,minimum=minimum,initialFrames=initial,initialBytes=initialBytes,
                       gateUs=gate,profile=profile,fallback=fallback,mode=mode)
         if end>start:
             header['MBps']=round((initialBytes+1024)/(end-start),3)
-        if version==8 and len(buf)==12288:
+        if version>=8 and len(buf)==12288:
             cost,decision=struct.unpack_from('<2I',buf,3964+208*32)
             header.update(decisionUs=decision,estimateMBps=round(1e6/cost,3) if cost else None,
                           fallbackReason='unsafe forecast at capacity' if fallback else '')
+        if version==9:
+            keys='requestedClass actualClass classError workerRequest workerActual workerError observeMB reservePct marginMs ioBoostRequested ioBoostError'
+            header.update(zip(keys.split(),struct.unpack_from('<11I',buf,3964+208*32+8)))
         samples=[]
         events=[]
-        for i in range(208 if version==8 else 40):
+        for i in range(208 if version>=8 else 40):
             a,b,n,blocked,need,acquired,ready,release=struct.unpack_from('<8I',buf,3964+32*i)
             if not a:continue
             if ready:events.append((ready,1,n))
@@ -70,6 +73,10 @@ def decode(path):
         first=header.get('firstUs',0)
         finish=header['waitDone']
         if first and finish>first:
+            intervals=[r['interval'] for r in rows[2:] if r['interval']]
+            if intervals:
+                header.update(onTimePct=round(100*sum(x<=108000 for x in intervals)/len(intervals),2),
+                              longestHoldUs=max(intervals),maxStallUs=max((x['underflowUs'] for x in samples),default=0))
             header.update(lastReadUs=max((x['endUs'] for x in samples),default=0),
                           playbackReadBytes=sum(x['bytes'] for x in samples if first<x['endUs']<=finish))
             header.update(underflows=sum(x['underflowUs']>0 for x in samples),
@@ -111,7 +118,11 @@ def decode(path):
         match=re.search(r'(\d+) ms exit=(\d+)',text)
         if match and f"child_pid={header['pid']}" in text.split():
             header.update(launcherMs=int(match[1]),launcherExit=int(match[2]))
-    if "launcherMs" in header:header["reserveMs"]=20000-header["launcherMs"]
+    if "launcherMs" in header:
+        header["reserveMs"]=20000-header["launcherMs"]
+        child=re.search(r'(\d+) ms child_pid=',text)
+        waited=re.search(r'(\d+) ms wait=',text)
+        if child and waited:header["waitReserveMs"]=20000-int(waited[1])+int(child[1])
     for suffix,data in [('events',[header]),('frames',rows)]:
         if data:
             with path.with_suffix('.'+suffix+'.csv').open('w',newline='') as f:

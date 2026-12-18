@@ -28,6 +28,8 @@ struct Metrics {
  DWORD capacity,minimum,initial,initialBytes,gate,profile,fallback,mode;
  Sample sample[208];
  DWORD estimateUsPerMB,decisionUs;
+ DWORD requestedClass,actualClass,classError,workerRequest,workerActual,workerError;
+ DWORD observeMB,reservePct,marginMs,ioBoostRequested,ioBoostError;
 };
 struct Live {
  DWORD pid, ready, openStart, openEnd, headerStart, headerEnd, finalWait,
@@ -55,7 +57,7 @@ void openLive(){
  }
  CloseHandle(f);
  if(live==&fallback){line("live_mapping_failed",1);return;}
- live->version=8;
+ live->version=9;
  live->pid=GetCurrentProcessId();
  live->ready=us();
  live->overhead=live->ready-t;
@@ -111,11 +113,23 @@ int play(HWND w,const wchar_t* name,DWORD fps){
  stream.cap=option(L"BC_CAP",32);
  stream.minimum=option(L"BC_MIN",4);
  stream.profile=option(L"BC_SIM",0);
+ stream.priority=option(L"BC_PRIORITY",0);
+ stream.worker=option(L"BC_WORKER",0);
+ stream.ioBoost=option(L"BC_IOBOOST",0);
+ stream.observe=option(L"BC_MB",4);
+ stream.reserve=option(L"BC_RESERVE",stream.mode==3?10:20);
+ stream.margin=option(L"BC_MARGIN",stream.mode==3?150:750);
+ if(stream.profile==8&&(!stream.mode||!stream.loadReplay()))return 2;
 #else
- stream.mode=2;stream.cap=32;stream.minimum=4;
+ // Isolated sign-in candidate. The simulator alone reads environment options.
+ stream.mode=1;stream.cap=32;stream.minimum=14;
+ stream.observe=4;stream.reserve=10;stream.margin=150;
 #endif
- if(stream.mode>2||stream.profile>7||!stream.cap||stream.cap>39||
+ if(stream.priority>2||stream.worker>1||stream.ioBoost>1||
+    !stream.observe||stream.observe>128||stream.reserve>100||stream.margin>5000||
+    stream.mode>3||stream.profile>8||!stream.cap||stream.cap>39||
     !stream.minimum||stream.minimum>stream.cap)return 2;
+ stream.configure();
  stream.stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);
  if(!stream.stop)return 15;
  live->metrics.mode=stream.mode;
@@ -143,7 +157,7 @@ int play(HWND w,const wchar_t* name,DWORD fps){
   live->reads++;
   if(!ReadFile(f,image+loaded,request,&got,nullptr)||got!=request)return 14;
   if(!stream.mode){
-   if(loaded&&!stream.delay(got,chunk.begin,loaded-1024))return 5;
+   if(loaded&&!stream.delay(got,chunk.begin,loaded-1024,0))return 5;
    chunk.end=us();chunk.bytes=got;
   }
   loaded+=got;

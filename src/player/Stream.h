@@ -2,10 +2,10 @@ DWORD option(const wchar_t* name,DWORD fallback){
  wchar_t buf[8];
  DWORD n=GetEnvironmentVariableW(name,buf,8);
  if(!n)return fallback;
- if(n>=8)return 999;
+ if(n>=8)return MAXDWORD;
  DWORD v=0;
  for(DWORD i=0;i<n;++i){
-  if(buf[i]<L'0'||buf[i]>L'9')return 999;
+  if(buf[i]<L'0'||buf[i]>L'9')return MAXDWORD;
   v=v*10+buf[i]-L'0';
  }
  return v;
@@ -16,9 +16,36 @@ struct Stream {
  const Header* header;
  BYTE* slots[40];
  DWORD cap,minimum,profile,mode;
+ DWORD priority,worker,ioBoost,observe,reserve,margin;
+ void configure(){
+  auto& m=live->metrics;
+  m.observeMB=observe;m.reservePct=reserve;m.marginMs=margin;
+  m.ioBoostRequested=ioBoost;
+  // Win32 FILE_IO_PRIORITY_HINT_INFO has no above-normal hint.
+  m.ioBoostError=ioBoost?ERROR_NOT_SUPPORTED:0;
+  DWORD c=priority==2?HIGH_PRIORITY_CLASS:priority?ABOVE_NORMAL_PRIORITY_CLASS:NORMAL_PRIORITY_CLASS;
+  m.requestedClass=c;
+  if(!SetPriorityClass(GetCurrentProcess(),c))m.classError=GetLastError();
+  m.actualClass=GetPriorityClass(GetCurrentProcess());
+  if(!m.actualClass&&!m.classError)m.classError=GetLastError();
+  m.workerRequest=worker;
+ }
+#ifdef SIMULATE_IO
+ DWORD replay[39];
+ bool loadReplay(){
+  HANDLE f=CreateFileW(L"delay.bin",GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+  if(f==INVALID_HANDLE_VALUE)return false;
+  DWORD got=0;
+  BOOL ok=ReadFile(f,replay,sizeof replay,&got,nullptr);
+  CloseHandle(f);
+  if(!ok||got!=sizeof replay)return false;
+  for(DWORD t:replay)if(t>19000000)return false;
+  return true;
+ }
+#endif
  DWORD slot(DWORD i)const{return (i-1)%cap;}
  bool cancelled(){return WaitForSingleObject(stop,0)!=WAIT_TIMEOUT;}
- bool delay(DWORD bytes,DWORD start,DWORD offset){
+ bool delay(DWORD bytes,DWORD start,DWORD offset,DWORD index){
 #ifdef SIMULATE_IO
   if(profile){
    DWORD target=0;
@@ -34,6 +61,7 @@ struct Stream {
    if(profile==5&&offset<64000000&&offset+bytes>=64000000)target+=650000;
    if(profile==6&&offset<96000000&&offset+bytes>=96000000)target+=650000;
    if(profile==7)return WaitForSingleObject(stop,30000)==WAIT_TIMEOUT;
+   if(profile==8)target=replay[index-1];
    DWORD elapsed=us()-start;
    if(target>elapsed&&WaitForSingleObject(stop,(target-elapsed+999)/1000)!=WAIT_TIMEOUT)return false;
   }
@@ -44,7 +72,16 @@ struct Stream {
   if(i==39)return true;
   if(i<minimum)return false;
   if(mode==1)return true; // Fixed threshold control.
-  if(bytes<4000000)return false;
+  if(bytes<observe*1000000)return false;
+  if(mode==3){
+   // Shortest trailing suffix covering the requested observation size.
+   // A slow read leaves the estimate after enough new bytes arrive.
+   DWORD first=i;
+   bytes=header->block[i].len;
+   while(first>1&&bytes<observe*1000000)bytes+=header->block[--first].len;
+   elapsed=live->metrics.sample[i].end-live->metrics.sample[first].begin;
+   worst=0;
+  }
   // Conservative us/MB over the full prefix and slowest >=4 MB window.
   // This includes scheduling delay without extrapolating one tiny frame.
   ULONGLONG cost=ULONGLONG(elapsed)*1000000/bytes;
@@ -55,11 +92,17 @@ struct Stream {
   DWORD pending=0;
   for(DWORD j=i+1;j<=39;++j){
    pending+=header->block[j].len;
-   if(cost*pending/1000000*12/10+750000>(j-1)*100000)return false;
+   if(cost*pending/1000000*(100+reserve)/100+margin*1000>(j-1)*100000)return false;
   }
   return true;
  }
  DWORD produce(){
+  HANDLE self=GetCurrentThread();
+  auto& m=live->metrics;
+  if(!SetThreadPriority(self,worker?THREAD_PRIORITY_ABOVE_NORMAL:THREAD_PRIORITY_NORMAL))
+   m.workerError=GetLastError();
+  m.workerActual=GetThreadPriority(self);
+  if(m.workerActual==THREAD_PRIORITY_ERROR_RETURN&&!m.workerError)m.workerError=GetLastError();
   DWORD bytes=0,worst=0,originUs=us(),windowStart=originUs,windowBytes=0;
   bool started=false;
   for(DWORD i=1;i<=39;++i){
@@ -83,12 +126,12 @@ struct Stream {
    s.begin=us();
    live->reads++;
    if(!ReadFile(file,dst,n,&got,nullptr)||got!=n)return 14;
-   if(!delay(n,s.begin,bytes))return 5;
+   if(!delay(n,s.begin,bytes,i))return 5;
    s.end=us();s.bytes=n;
    bytes+=n;
    live->loaded=1024+bytes;
    windowBytes+=n;
-   if(windowBytes>=4000000){
+   if(windowBytes>=observe*1000000){
     DWORD cost=DWORD(ULONGLONG(s.end-windowStart)*1000000/windowBytes);
     if(cost>worst)worst=cost;
     windowBytes=0;

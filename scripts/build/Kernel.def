@@ -50,3 +50,8 @@ WaitForMultipleObjects
 CreateThread
 CancelSynchronousIo
 GetExitCodeThread
+SetPriorityClass
+GetPriorityClass
+GetCurrentThread
+SetThreadPriority
+GetThreadPriority
