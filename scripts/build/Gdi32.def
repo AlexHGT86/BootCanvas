@@ -1,0 +1,6 @@
+LIBRARY Gdi32.dll
+EXPORTS
+PatBlt
+StretchDIBits
+GdiFlush
+SetStretchBltMode

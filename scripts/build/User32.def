@@ -1,0 +1,19 @@
+LIBRARY User32.dll
+EXPORTS
+SetProcessDPIAware
+GetSystemMetrics
+RegisterClassW
+CreateWindowExW
+ShowWindow
+UpdateWindow
+DestroyWindow
+SetCursor
+BeginPaint
+EndPaint
+DefWindowProcW
+PeekMessageW
+DispatchMessageW
+MsgWaitForMultipleObjects
+GetDC
+ReleaseDC
+wsprintfA

@@ -1,0 +1,4 @@
+LIBRARY Cabinet.dll
+EXPORTS
+CreateDecompressor
+Decompress
