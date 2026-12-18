@@ -21,13 +21,22 @@ struct Row {
  DWORD number, due, ioStart, ioEnd, bytes, crcStart, crcEnd, waitStart, waitEnd,
        drawStart, drawEnd, actual, cumulative, completed, decodeStart, decodeEnd;
 };
+// Single producer, single consumer. Each completion event is signalled once.
+// Slots remain owned by the consumer until decompression has finished.
+struct Sample {DWORD begin,end,bytes,blocked,need,acquired,ready,release;};
+struct Metrics {
+ DWORD capacity,minimum,initial,initialBytes,gate,profile,fallback,mode;
+ Sample sample[208];
+ DWORD estimateUsPerMB,decisionUs;
+};
 struct Live {
  DWORD pid, ready, openStart, openEnd, headerStart, headerEnd, finalWait,
        waitDone, returned, result, destroyStart, destroyEnd, summary, exiting, exitCode, overhead;
  Row rows[60];
  DWORD version, preloadStart, preloadEnd, loaded, reads, peakKiB, cpuUs;
+ Metrics metrics;
 };
-static_assert(sizeof(Live)<=4096,"trace size");
+static_assert(sizeof(Live)<=12288,"trace size");
 Live fallback;
 volatile Live* live=&fallback;
 DWORD us(){
@@ -38,15 +47,15 @@ void openLive(){
  DWORD t=us();
  HANDLE f=CreateFileW(L"GDI-Live.bin",GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
  if(f==INVALID_HANDLE_VALUE){line("live_error",GetLastError());return;}
- HANDLE m=CreateFileMappingW(f,nullptr,PAGE_READWRITE,0,4096,nullptr);
+ HANDLE m=CreateFileMappingW(f,nullptr,PAGE_READWRITE,0,12288,nullptr);
  if(m){
-  void *p=MapViewOfFile(m,FILE_MAP_WRITE,0,0,4096);
+  void *p=MapViewOfFile(m,FILE_MAP_WRITE,0,0,12288);
   if(p)live=(volatile Live*)p;
   CloseHandle(m);
  }
  CloseHandle(f);
  if(live==&fallback){line("live_mapping_failed",1);return;}
- live->version=6;
+ live->version=8;
  live->pid=GetCurrentProcessId();
  live->ready=us();
  live->overhead=live->ready-t;
@@ -90,18 +99,36 @@ bool until(DWORD deadline){
   MsgWaitForMultipleObjects(0,nullptr,FALSE,(deadline-t+999)/1000,QS_ALLINPUT);
  }
 }
+#include "Stream.h"
 int play(HWND w,const wchar_t* name,DWORD fps){
  live->openStart=us();
  HANDLE f=CreateFileW(name,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
  live->openEnd=us();
  if(f==INVALID_HANDLE_VALUE)return 13;
+ stream.file=f;
+#ifdef SIMULATE_IO
+ stream.mode=option(L"BC_MODE",0);
+ stream.cap=option(L"BC_CAP",32);
+ stream.minimum=option(L"BC_MIN",4);
+ stream.profile=option(L"BC_SIM",0);
+#else
+ stream.mode=2;stream.cap=32;stream.minimum=4;
+#endif
+ if(stream.mode>2||stream.profile>7||!stream.cap||stream.cap>39||
+    !stream.minimum||stream.minimum>stream.cap)return 2;
+ stream.stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+ if(!stream.stop)return 15;
+ live->metrics.mode=stream.mode;
+ live->metrics.capacity=stream.cap;
+ live->metrics.minimum=stream.minimum;
+ live->metrics.profile=stream.profile;
  line("opened_10.gt",1);
  LARGE_INTEGER size;
  live->preloadStart=live->headerStart=us();
  constexpr DWORD MaxBytes=1024+39*2*N;
  if(!GetFileSizeEx(f,&size)||size.QuadPart<1024||size.QuadPart>MaxBytes)return 14;
  DWORD length=DWORD(size.QuadPart);
- BYTE* image=(BYTE*)VirtualAlloc(nullptr,length,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+ BYTE* image=(BYTE*)VirtualAlloc(nullptr,stream.mode?1024:length,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
  if(!image)return 15;
  // Keep the file cursor sequential. Pump window messages between bounded reads.
  DWORD loaded=0;
@@ -111,8 +138,14 @@ int play(HWND w,const wchar_t* name,DWORD fps){
   DWORD request=loaded?length-loaded:1024;
   if(request>Chunk)request=Chunk;
   DWORD got=0;
+  volatile Sample& chunk=live->metrics.sample[live->reads];
+  if(!stream.mode)chunk.begin=us();
   live->reads++;
   if(!ReadFile(f,image+loaded,request,&got,nullptr)||got!=request)return 14;
+  if(!stream.mode){
+   if(loaded&&!stream.delay(got,chunk.begin,loaded-1024))return 5;
+   chunk.end=us();chunk.bytes=got;
+  }
   loaded+=got;
   live->loaded=loaded;
   if(loaded==1024){
@@ -128,10 +161,19 @@ int play(HWND w,const wchar_t* name,DWORD fps){
    }
    if(offset!=length)return 14;
    live->headerEnd=us();
+   if(stream.mode){
+    stream.header=&header;
+    int rc=stream.launch();
+    if(rc)return rc;
+    break;
+   }
   }
  }
- CloseHandle(f);
- live->preloadEnd=us();
+ if(!stream.mode){
+  CloseHandle(f);stream.file=nullptr;
+  live->metrics.initial=39;live->metrics.initialBytes=length-1024;
+  live->metrics.gate=live->preloadEnd=us();
+ }
  const Header& header=*reinterpret_cast<const Header*>(image);
  HANDLE decoder=nullptr;
  if(!CreateDecompressor(4,nullptr,&decoder))return 18;
@@ -154,9 +196,22 @@ int play(HWND w,const wchar_t* name,DWORD fps){
   BYTE* next=front==pool?pool+N:pool;
   {
    SIZE_T n=0;
+   volatile Sample& sample=live->metrics.sample[i];
+   BYTE* source=image;
+   if(stream.mode){
+    sample.need=us();
+    int rc=stream.wait(stream.ready[i]);
+    if(rc)return rc;
+    sample.acquired=us();
+    source=stream.slots[stream.slot(i)];
+   }else source+=block.offset;
    r.decodeStart=us();
-   BOOL success=Decompress(decoder,image+block.offset,block.len,next,block.raw,&n);
+   BOOL success=Decompress(decoder,source,block.len,next,block.raw,&n);
    r.decodeEnd=us();
+   if(stream.mode){
+    sample.release=us();
+    SetEvent(stream.released[i]);
+   }
    if(!success||n!=block.raw)return 19;
    r.crcStart=us();
    DWORD crc=RtlComputeCrc32(0,next,block.raw);
@@ -230,6 +285,7 @@ int run(){
  zero.drawEnd=us();zero.actual=zero.drawEnd;zero.completed=quit?0:1;
  stats[1]=now();line("black_fullscreen",!quit);
  int rc=play(w,ten?L"10.gt":L"15.gt",ten?10:15);
+ stream.finish();
  live->returned=us();
  PROCESS_MEMORY_COUNTERS counters;
  if(K32GetProcessMemoryInfo(GetCurrentProcess(),&counters,sizeof counters))

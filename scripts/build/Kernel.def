@@ -44,3 +44,9 @@ CreateFileMappingW
 MapViewOfFile
 CreateWaitableTimerExW
 SetWaitableTimer
+CreateEventW
+SetEvent
+WaitForMultipleObjects
+CreateThread
+CancelSynchronousIo
+GetExitCodeThread

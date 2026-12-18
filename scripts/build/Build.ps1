@@ -28,7 +28,10 @@ try {
  }
  Build-LauncherBinary ../src/launcher/BootLauncher.cpp BootLauncher.exe
  Build-LauncherBinary ../src/player/Frames.cpp Frames.exe
- if($Tests){Build-LauncherBinary ../tests/Stall.cpp Stall.exe}
+ if($Tests){
+  Build-LauncherBinary ../tests/Stall.cpp Stall.exe
+  Build-LauncherBinary ../tests/Sim.cpp Sim.exe
+ }
 }finally{
  Pop-Location
  $env:ZIG_GLOBAL_CACHE_DIR,$env:ZIG_LOCAL_CACHE_DIR,$env:TEMP,$env:TMP=$old

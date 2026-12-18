@@ -3,7 +3,7 @@ import struct,csv,sys,re,statistics,math
 def decode(path):
     path=Path(path)
     buf=path.read_bytes()
-    assert len(buf)==4096
+    assert len(buf) in (4096,8192,12288)
     header=dict(zip('pid ready openStart openEnd headerStart headerEnd finalWait waitDone returned result destroyStart destroyEnd summary exiting exitCode overhead'.split(),struct.unpack_from('<16I',buf)))
     names='number due ioStart ioEnd bytes crcStart crcEnd waitStart waitEnd drawStart drawEnd actual cumulative completed decodeStart decodeEnd'.split()
     rows=[]
@@ -21,7 +21,7 @@ def decode(path):
     if not header['returned']:header['result']=''
     if not header['exiting']:header['exitCode']=''
     version,start,end,total,reads,peak=struct.unpack_from('<6I',buf,3904)
-    if version in (5,6):
+    if version in (5,6,7,8):
         header.update(loadedBytes=total,readCalls=reads,peakKiB=peak or '')
         if end>start:
             header.update(preloadUs=end-start,MBps=round(total/(end-start),3))
@@ -37,15 +37,81 @@ def decode(path):
             header.update(meanUs=statistics.mean(gaps),minUs=gaps[0],maxUs=gaps[-1],
                           stdUs=statistics.pstdev(gaps),p95Us=gaps[math.ceil(.95*len(gaps))-1],
                           p99Us=gaps[-1],lateFrames=sum(r['late']>8000 for r in rows[1:]))
-            if version==6:
+            if version in (6,7,8):
                 cpu=struct.unpack_from('<I',buf,3928)[0]
                 header.update(cpuUs=cpu,cpuPercentOneCore=round(cpu*100/duration,3))
+    if version in (7,8):
+        capacity,minimum,initial,initialBytes,gate,profile,fallback,mode=struct.unpack_from('<8I',buf,3932)
+        header.update(capacity=capacity,minimum=minimum,initialFrames=initial,initialBytes=initialBytes,
+                      gateUs=gate,profile=profile,fallback=fallback,mode=mode)
+        if end>start:
+            header['MBps']=round((initialBytes+1024)/(end-start),3)
+        if version==8 and len(buf)==12288:
+            cost,decision=struct.unpack_from('<2I',buf,3964+208*32)
+            header.update(decisionUs=decision,estimateMBps=round(1e6/cost,3) if cost else None,
+                          fallbackReason='unsafe forecast at capacity' if fallback else '')
+        samples=[]
+        events=[]
+        for i in range(208 if version==8 else 40):
+            a,b,n,blocked,need,acquired,ready,release=struct.unpack_from('<8I',buf,3964+32*i)
+            if not a:continue
+            if ready:events.append((ready,1,n))
+            if release:events.append((release,-1,-n))
+            stall=max(0,ready-need) if i>1 and need else 0
+            samples.append(dict(index=i,beginUs=a,endUs=b,bytes=n,
+                MBps=round(n/(b-a),3) if b>a else '',producerWaitUs=blocked,
+                needUs=need,readyUs=ready,releasedUs=release,consumerWaitUs=max(0,acquired-need),
+                underflowUs=stall,cause='next compressed frame unavailable' if stall else ''))
+        if samples:
+            with path.with_suffix('.io.csv').open('w',newline='') as f:
+                out=csv.DictWriter(f,fieldnames=samples[0])
+                out.writeheader()
+                out.writerows(samples)
+        first=header.get('firstUs',0)
+        finish=header['waitDone']
+        if first and finish>first:
+            header.update(lastReadUs=max((x['endUs'] for x in samples),default=0),
+                          playbackReadBytes=sum(x['bytes'] for x in samples if first<x['endUs']<=finish))
+            header.update(underflows=sum(x['underflowUs']>0 for x in samples),
+                stalledUs=sum(x['underflowUs'] for x in samples),
+                workerWaitUs=sum(x['producerWaitUs'] for x in samples),
+                consumerWaitUs=sum(x['consumerWaitUs'] for x in samples),
+                pacingWaitUs=sum(r['waitDuration'] or 0 for r in rows),
+                overlapUs=sum(max(0,min(finish,x['endUs'])-max(first,x['beginUs'])) for x in samples))
+            if not mode:
+                # The full buffer is resident. Count unread blocks after each decode.
+                events=[(gate,39,initialBytes)]
+                for r in rows[1:]:
+                    events.append((r['decodeEnd'],-1,0))
+            # Queue includes the compressed slot held by the decoder.
+            for field,k in [('Frames',1),('Bytes',2)]:
+                level=area=0
+                t=first
+                levels=[]
+                for event in sorted(events):
+                    at=min(event[0],finish)
+                    if at>t:
+                        levels.append(level)
+                        area+=(at-t)*level
+                        t=at
+                    if at==finish:break
+                    level+=event[k]
+                levels.append(level)
+                area+=(finish-t)*level
+                if not mode and field=='Bytes':
+                    header.update(minBytes='',maxBytes='',avgBytes='')
+                    # Full-mode reads are chunks, so per-frame unread bytes are unknown.
+                    continue
+                header['min'+field]=min(levels)
+                header['max'+field]=max(levels)
+                header['avg'+field]=round(area/(finish-first),2)
     log=path.with_name('GDI-Launcher.log')
     if log.exists():
         text=log.read_text()
         match=re.search(r'(\d+) ms exit=(\d+)',text)
         if match and f"child_pid={header['pid']}" in text.split():
             header.update(launcherMs=int(match[1]),launcherExit=int(match[2]))
+    if "launcherMs" in header:header["reserveMs"]=20000-header["launcherMs"]
     for suffix,data in [('events',[header]),('frames',rows)]:
         if data:
             with path.with_suffix('.'+suffix+'.csv').open('w',newline='') as f:
