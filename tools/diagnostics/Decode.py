@@ -1,5 +1,5 @@
 from pathlib import Path
-import struct,csv,sys
+import struct,csv,sys,re
 def decode(path):
     path=Path(path)
     buf=path.read_bytes()
@@ -20,6 +20,25 @@ def decode(path):
         rows.append(r)
     if not header['returned']:header['result']=''
     if not header['exiting']:header['exitCode']=''
+    version,start,end,total,reads,peak=struct.unpack_from('<6I',buf,3904)
+    if version==5:
+        header.update(loadedBytes=total,readCalls=reads,peakKiB=peak or '')
+        if end>start:
+            header.update(preloadUs=end-start,MBps=round(total/(end-start),3))
+    if rows:
+        header['blackUs']=rows[0]['actual']
+    if len(rows)>1 and rows[1]['completed']:
+        first=rows[1]['actual']
+        header.update(firstUs=first,blackWaitUs=first-rows[0]['actual'])
+        if len(rows)==40 and rows[-1]['completed'] and header['waitDone']>first:
+            duration=header['waitDone']-first
+            header.update(animationUs=duration,fps=round(39e6/duration,3))
+    log=path.with_name('GDI-Launcher.log')
+    if log.exists():
+        text=log.read_text()
+        match=re.search(r'(\d+) ms exit=(\d+)',text)
+        if match and f"child_pid={header['pid']}" in text.split():
+            header.update(launcherMs=int(match[1]),launcherExit=int(match[2]))
     for suffix,data in [('events',[header]),('frames',rows)]:
         if data:
             with path.with_suffix('.'+suffix+'.csv').open('w',newline='') as f:

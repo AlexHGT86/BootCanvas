@@ -1,5 +1,7 @@
 # BootCanvas
 
+> Local Phase 5 A experiment. Only compressed native 1440p GT04 is accepted. See [measurements and limitations](docs/phase5.md).
+
 **v0.1.0-alpha · Windows 11 x64 · C++17**
 
 BootCanvas plays a custom full-screen animation during interactive Windows sign-in. It grew out of experiments with slow video-player startup and visible desktop transitions. A small launcher supervises a native GDI player that draws black first and then displays every frame in order.

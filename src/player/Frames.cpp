@@ -1,14 +1,15 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <psapi.h>
 #include "../Trace.h"
 extern "C" __declspec(dllimport) DWORD WINAPI RtlComputeCrc32(DWORD,const void*,DWORD);
 extern "C" __declspec(dllimport) BOOL WINAPI CreateDecompressor(DWORD,void*,HANDLE*);
 extern "C" __declspec(dllimport) BOOL WINAPI Decompress(HANDLE,void*,SIZE_T,void*,SIZE_T,SIZE_T*);
 constexpr DWORD M=1920*1080*3;
 constexpr int W=2560,H=1440,N=W*H*3;
-struct Entry {DWORD slot,crc;};
+
 struct Block {DWORD offset,len,raw,crc,packed;};
-struct Header {DWORD magic,fps,count,slots; union {Entry frame[60];Block block[40];};} h;
+struct Header {DWORD magic,fps,count,slots; Block block[40];};
 BITMAPINFO bmi;
 WNDCLASSW wc;
 RECT bounds;
@@ -24,6 +25,7 @@ struct Live {
  DWORD pid, ready, openStart, openEnd, headerStart, headerEnd, finalWait,
        waitDone, returned, result, destroyStart, destroyEnd, summary, exiting, exitCode, overhead;
  Row rows[60];
+ DWORD version, preloadStart, preloadEnd, loaded, reads, peakKiB;
 };
 static_assert(sizeof(Live)<=4096,"trace size");
 Live fallback;
@@ -44,6 +46,7 @@ void openLive(){
  }
  CloseHandle(f);
  if(live==&fallback){line("live_mapping_failed",1);return;}
+ live->version=5;
  live->pid=GetCurrentProcessId();
  live->ready=us();
  live->overhead=live->ready-t;
@@ -80,65 +83,68 @@ int play(HWND w,const wchar_t* name,DWORD fps,DWORD t0){
  live->openEnd=us();
  if(f==INVALID_HANDLE_VALUE)return 13;
  line("opened_10.gt",1);
- DWORD got;
  LARGE_INTEGER size;
- live->headerStart=us();
- if(!GetFileSizeEx(f,&size)||!ReadFile(f,&h,sizeof h,&got,nullptr)||got!=sizeof h||
- h.fps!=10||fps!=10||h.count!=40||h.slots!=39)return 14;
- bool extended=h.magic==0x34305447;
- HANDLE decoder=nullptr;
- BYTE* compressed=nullptr;
- if(extended){
-  DWORD offset=1024;
-  for(DWORD i=1;i<40;i++){
-   Block e=h.block[i];
-   if(e.offset!=offset||!e.len||e.len>2*N||e.packed>1||(!e.packed&&e.len!=e.raw)||
-      (e.raw!=N&&e.raw!=M)||(i==39&&e.raw!=N)||e.packed!=h.block[1].packed)return 14;
-   offset+=e.len;
+ live->preloadStart=live->headerStart=us();
+ constexpr DWORD MaxBytes=1024+39*2*N;
+ if(!GetFileSizeEx(f,&size)||size.QuadPart<1024||size.QuadPart>MaxBytes)return 14;
+ DWORD length=DWORD(size.QuadPart);
+ BYTE* image=(BYTE*)VirtualAlloc(nullptr,length,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+ if(!image)return 15;
+ // Keep the file cursor sequential. Pump window messages between bounded reads.
+ DWORD loaded=0;
+ while(loaded<length){
+  if(!until(now()))return 5;
+  constexpr DWORD Chunk=4*1024*1024;
+  DWORD request=loaded?length-loaded:1024;
+  if(request>Chunk)request=Chunk;
+  DWORD got=0;
+  live->reads++;
+  if(!ReadFile(f,image+loaded,request,&got,nullptr)||got!=request)return 14;
+  loaded+=got;
+  live->loaded=loaded;
+  if(loaded==1024){
+   const Header& header=*reinterpret_cast<const Header*>(image);
+   if(header.magic!=0x34305447||header.fps!=10||fps!=10||
+      header.count!=40||header.slots!=39)return 14;
+   DWORD offset=1024;
+   for(DWORD i=1;i<40;i++){
+    Block e=header.block[i];
+    if(e.offset!=offset||!e.len||e.len>2*N||e.len>length-offset||
+       e.raw!=N||e.packed!=1)return 14;
+    offset+=e.len;
+   }
+   if(offset!=length)return 14;
+   live->headerEnd=us();
   }
-  if(size.QuadPart!=offset)return 14;
-  if(h.block[1].packed){
-   compressed=(BYTE*)VirtualAlloc(nullptr,2*N,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
-   if(!compressed||!CreateDecompressor(4,nullptr,&decoder))return 18;
-  }
- }else{
-  if(h.magic!=0x33305447||size.QuadPart!=1024+h.slots*N||h.frame[0].slot)return 14;
-  for(DWORD i=1;i<40;i++)if(h.frame[i].slot!=i)return 14;
  }
- live->headerEnd=us();
+ CloseHandle(f);
+ live->preloadEnd=us();
+ const Header& header=*reinterpret_cast<const Header*>(image);
+ HANDLE decoder=nullptr;
+ if(!CreateDecompressor(4,nullptr,&decoder))return 18;
  auto pool=(BYTE*)VirtualAlloc(nullptr,N*2,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
  if(!pool)return 15;
  DWORD last=0;
 
  DWORD previous=t0;
- for(DWORD i=1;i<h.count;i++){
+ for(DWORD i=1;i<header.count;i++){
   volatile Row& r=live->rows[i];
   r.number=i;
   r.due=(previous+1000/fps)*1000;
-  Block block;
-  if(extended)block=h.block[i];
-  else block={1024+(i-1)*N,N,N,h.frame[i].crc,0};
-  Entry e={i,block.crc};
+  if(!until(now()))return 5;
+  Block block=header.block[i];
+
   BYTE* next=front==pool?pool+N:pool;
-  if(e.slot && e.slot!=last){
-   DWORD pos=block.offset;
-   got=0;
-   r.ioStart=us();
-   bool ok=SetFilePointer(f,pos,nullptr,FILE_BEGIN)==pos && ReadFile(f,decoder?compressed:next,block.len,&got,nullptr);
-   r.ioEnd=us();
-   r.bytes=got;
-   if(!ok||got!=block.len)return 14;
-   if(decoder){
-    SIZE_T n=0;
-    r.decodeStart=us();
-    BOOL success=Decompress(decoder,compressed,got,next,block.raw,&n);
-    r.decodeEnd=us();
-    if(!success||n!=block.raw)return 19;
-   }
+  {
+   SIZE_T n=0;
+   r.decodeStart=us();
+   BOOL success=Decompress(decoder,image+block.offset,block.len,next,block.raw,&n);
+   r.decodeEnd=us();
+   if(!success||n!=block.raw)return 19;
    r.crcStart=us();
    DWORD crc=RtlComputeCrc32(0,next,block.raw);
    r.crcEnd=us();
-   if(crc!=e.crc)return 14;
+   if(crc!=block.crc)return 14;
   }
   // Never recover lost time by shortening the next frame.
   DWORD due=previous+1000/fps;
@@ -149,22 +155,22 @@ int play(HWND w,const wchar_t* name,DWORD fps,DWORD t0){
   DWORD t=now();
   if(t>due+8)stats[4]++;
 
-  if(last!=e.slot){
+  if(last!=i){
    bmi.bmiHeader.biWidth=block.raw==M?1920:W;
    bmi.bmiHeader.biHeight=block.raw==M?-1080:-H;
-   front=e.slot?next:nullptr;
+   front=i?next:nullptr;
    r.drawStart=us();
    HDC dc=GetDC(w);bool ok=paint(dc);GdiFlush();ReleaseDC(w,dc);
    r.drawEnd=us();
    if(!ok)return 16;
-   last=e.slot;stats[6]++;
+   last=i;stats[6]++;
    if(!stats[2]){stats[2]=now();line("first_data_frame",i);}
   }
   stats[3]=previous=now();
   r.actual=r.drawEnd?r.drawEnd:us();
   r.cumulative=r.actual-live->rows[0].actual;
   r.completed=1;
-  if(i==h.count-1)line("last_frame",i);
+  if(i==header.count-1)line("last_frame",i);
  }
  DWORD end=previous+1000/fps;
 
@@ -199,7 +205,10 @@ int run(){
  zero.drawEnd=us();zero.actual=zero.drawEnd;zero.completed=quit?0:1;
  stats[1]=now();line("black_fullscreen",!quit);
  int rc=play(w,ten?L"10.gt":L"15.gt",ten?10:15,stats[1]);
- live->returned=us();live->result=rc;
+ live->returned=us();
+ PROCESS_MEMORY_COUNTERS counters;
+ if(K32GetProcessMemoryInfo(GetCurrentProcess(),&counters,sizeof counters))
+  live->peakKiB=DWORD(counters.PeakWorkingSetSize/1024);live->result=rc;
  live->destroyStart=us();
  DestroyWindow(w);
  live->destroyEnd=us();
