@@ -25,7 +25,7 @@ struct Live {
  DWORD pid, ready, openStart, openEnd, headerStart, headerEnd, finalWait,
        waitDone, returned, result, destroyStart, destroyEnd, summary, exiting, exitCode, overhead;
  Row rows[60];
- DWORD version, preloadStart, preloadEnd, loaded, reads, peakKiB;
+ DWORD version, preloadStart, preloadEnd, loaded, reads, peakKiB, cpuUs;
 };
 static_assert(sizeof(Live)<=4096,"trace size");
 Live fallback;
@@ -46,7 +46,7 @@ void openLive(){
  }
  CloseHandle(f);
  if(live==&fallback){line("live_mapping_failed",1);return;}
- live->version=5;
+ live->version=6;
  live->pid=GetCurrentProcessId();
  live->ready=us();
  live->overhead=live->ready-t;
@@ -69,15 +69,28 @@ LRESULT CALLBACK events(HWND w,UINT m,WPARAM k,LPARAM l){
  if(m==WM_PAINT){PAINTSTRUCT ps;HDC dc=BeginPaint(w,&ps);if(!paint(dc))quit=true;EndPaint(w,&ps);return 0;}
  return DefWindowProcW(w,m,k,l);
 }
+HANDLE timer;
+ULONGLONG cpuTime(){
+ FILETIME created,ended,kernel,user;
+ if(!GetProcessTimes(GetCurrentProcess(),&created,&ended,&kernel,&user))return 0;
+ return (ULONGLONG(kernel.dwHighDateTime)+user.dwHighDateTime)*4294967296ULL+
+        kernel.dwLowDateTime+ULONGLONG(user.dwLowDateTime);
+}
+// QPC microseconds from worker entry. Wake for messages or the next deadline.
 bool until(DWORD deadline){
  for(;;){
   MSG m;
   while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){DispatchMessageW(&m);if(quit)return false;}
-  DWORD t=now(); if(t>=deadline)return true;
-  MsgWaitForMultipleObjects(0,nullptr,FALSE,deadline-t,QS_ALLINPUT);
+  DWORD t=us(); if(t>=deadline)return true;
+  LARGE_INTEGER relative;
+  relative.QuadPart=-10LL*(deadline-t);
+  if(timer && SetWaitableTimer(timer,&relative,0,nullptr,nullptr,FALSE)){
+   if(MsgWaitForMultipleObjects(1,&timer,FALSE,INFINITE,QS_ALLINPUT)!=WAIT_FAILED)continue;
+  }
+  MsgWaitForMultipleObjects(0,nullptr,FALSE,(deadline-t+999)/1000,QS_ALLINPUT);
  }
 }
-int play(HWND w,const wchar_t* name,DWORD fps,DWORD t0){
+int play(HWND w,const wchar_t* name,DWORD fps){
  live->openStart=us();
  HANDLE f=CreateFileW(name,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
  live->openEnd=us();
@@ -93,7 +106,7 @@ int play(HWND w,const wchar_t* name,DWORD fps,DWORD t0){
  // Keep the file cursor sequential. Pump window messages between bounded reads.
  DWORD loaded=0;
  while(loaded<length){
-  if(!until(now()))return 5;
+  if(!until(0))return 5;
   constexpr DWORD Chunk=4*1024*1024;
   DWORD request=loaded?length-loaded:1024;
   if(request>Chunk)request=Chunk;
@@ -126,12 +139,16 @@ int play(HWND w,const wchar_t* name,DWORD fps,DWORD t0){
  if(!pool)return 15;
  DWORD last=0;
 
- DWORD previous=t0;
+ // High-resolution auto-reset timer. Fall back to a normal message wait.
+ timer=CreateWaitableTimerExW(nullptr,nullptr,2,TIMER_MODIFY_STATE|SYNCHRONIZE);
+ const DWORD period=1000000/fps;
+ DWORD due=live->rows[0].actual+period;
+ ULONGLONG cpuStart=0;
  for(DWORD i=1;i<header.count;i++){
   volatile Row& r=live->rows[i];
   r.number=i;
-  r.due=(previous+1000/fps)*1000;
-  if(!until(now()))return 5;
+  r.due=due;
+  if(!until(0))return 5;
   Block block=header.block[i];
 
   BYTE* next=front==pool?pool+N:pool;
@@ -146,14 +163,12 @@ int play(HWND w,const wchar_t* name,DWORD fps,DWORD t0){
    r.crcEnd=us();
    if(crc!=block.crc)return 14;
   }
-  // Never recover lost time by shortening the next frame.
-  DWORD due=previous+1000/fps;
+
   r.waitStart=us();
   bool waited=until(due);
   r.waitEnd=us();
   if(!waited)return 5;
-  DWORD t=now();
-  if(t>due+8)stats[4]++;
+
 
   if(last!=i){
    bmi.bmiHeader.biWidth=block.raw==M?1920:W;
@@ -166,17 +181,27 @@ int play(HWND w,const wchar_t* name,DWORD fps,DWORD t0){
    last=i;stats[6]++;
    if(!stats[2]){stats[2]=now();line("first_data_frame",i);}
   }
-  stats[3]=previous=now();
+  // Anchor on the first data draw. Rebase after stalls, never skip a slot.
+  if(i==1)cpuStart=cpuTime();
+  bool late=r.drawStart>due+8000;
+  if(late)stats[4]++;
+  if(i==1||late)due=r.drawStart;
+  if(r.drawEnd-r.drawStart>8000)due=r.drawEnd;
+  due+=period;
+  stats[3]=now();
   r.actual=r.drawEnd?r.drawEnd:us();
   r.cumulative=r.actual-live->rows[0].actual;
   r.completed=1;
   if(i==header.count-1)line("last_frame",i);
  }
- DWORD end=previous+1000/fps;
+ DWORD end=live->rows[39].actual+period;
 
  live->finalWait=us();
  bool finished=until(end);
  live->waitDone=us();
+ ULONGLONG cpuEnd=cpuTime();
+ if(cpuEnd>=cpuStart)live->cpuUs=DWORD((cpuEnd-cpuStart)/10);
+ if(timer)CloseHandle(timer);
  return finished?0:5;
 }
 int run(){
@@ -204,7 +229,7 @@ int run(){
  ShowWindow(w,SW_SHOW);UpdateWindow(w);GdiFlush();
  zero.drawEnd=us();zero.actual=zero.drawEnd;zero.completed=quit?0:1;
  stats[1]=now();line("black_fullscreen",!quit);
- int rc=play(w,ten?L"10.gt":L"15.gt",ten?10:15,stats[1]);
+ int rc=play(w,ten?L"10.gt":L"15.gt",ten?10:15);
  live->returned=us();
  PROCESS_MEMORY_COUNTERS counters;
  if(K32GetProcessMemoryInfo(GetCurrentProcess(),&counters,sizeof counters))

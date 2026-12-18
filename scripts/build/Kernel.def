@@ -42,3 +42,5 @@ lstrcpyW
 GetSystemTime
 CreateFileMappingW
 MapViewOfFile
+CreateWaitableTimerExW
+SetWaitableTimer

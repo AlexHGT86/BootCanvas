@@ -1,6 +1,6 @@
 # BootCanvas
 
-> Local Phase 5 A experiment. Only compressed native 1440p GT04 is accepted. See [measurements and limitations](docs/phase5.md).
+> Local [Phase 5B pacing experiment](docs/pacing.md). Only compressed native 1440p GT04 is accepted. See [measurements and limitations](docs/phase5.md).
 
 **v0.1.0-alpha · Windows 11 x64 · C++17**
 

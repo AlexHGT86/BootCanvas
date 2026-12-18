@@ -1,5 +1,5 @@
 from pathlib import Path
-import struct,csv,sys,re
+import struct,csv,sys,re,statistics,math
 def decode(path):
     path=Path(path)
     buf=path.read_bytes()
@@ -21,7 +21,7 @@ def decode(path):
     if not header['returned']:header['result']=''
     if not header['exiting']:header['exitCode']=''
     version,start,end,total,reads,peak=struct.unpack_from('<6I',buf,3904)
-    if version==5:
+    if version in (5,6):
         header.update(loadedBytes=total,readCalls=reads,peakKiB=peak or '')
         if end>start:
             header.update(preloadUs=end-start,MBps=round(total/(end-start),3))
@@ -33,6 +33,13 @@ def decode(path):
         if len(rows)==40 and rows[-1]['completed'] and header['waitDone']>first:
             duration=header['waitDone']-first
             header.update(animationUs=duration,fps=round(39e6/duration,3))
+            gaps=sorted(r['interval'] for r in rows[2:])
+            header.update(meanUs=statistics.mean(gaps),minUs=gaps[0],maxUs=gaps[-1],
+                          stdUs=statistics.pstdev(gaps),p95Us=gaps[math.ceil(.95*len(gaps))-1],
+                          p99Us=gaps[-1],lateFrames=sum(r['late']>8000 for r in rows[1:]))
+            if version==6:
+                cpu=struct.unpack_from('<I',buf,3928)[0]
+                header.update(cpuUs=cpu,cpuPercentOneCore=round(cpu*100/duration,3))
     log=path.with_name('GDI-Launcher.log')
     if log.exists():
         text=log.read_text()
