@@ -97,8 +97,16 @@ def scenarios(sizes,archive,raw):
             h=json.loads((d/'summary.json').read_text())
             cases['5A-'+str(j)+'-avg']=fixed(h['MBps'])
         for phase in ('5B','5C','5C3'):
-            for j,d in enumerate(sorted(archive.glob('BootCanvas-'+phase+'-*/Login-*')),1):
+            j=0
+            for d in sorted(archive.glob('BootCanvas-'+phase+'-*/Login-*')):
                 if phase=='5C3' and not (d/'verified').exists():continue
+                with (d/'GDI-Live.bin').open('rb') as trace:
+                    trace.seek(3904)
+                    version=int.from_bytes(trace.read(4),'little')
+                if version!={'5B':6,'5C':8,'5C3':10}[phase]:
+                    print('Skipping incompatible trace',d.name,phase,version)
+                    continue
+                j+=1
                 h=json.loads((d/'summary.json').read_text())
                 label=phase+'-'+str(j)
                 if (d/'GDI-Live.io.csv').exists():
