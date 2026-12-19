@@ -42,3 +42,16 @@ lstrcpyW
 GetSystemTime
 CreateFileMappingW
 MapViewOfFile
+CreateWaitableTimerExW
+SetWaitableTimer
+CreateEventW
+SetEvent
+WaitForMultipleObjects
+CreateThread
+CancelSynchronousIo
+GetExitCodeThread
+SetPriorityClass
+GetPriorityClass
+GetCurrentThread
+SetThreadPriority
+GetThreadPriority

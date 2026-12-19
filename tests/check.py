@@ -15,6 +15,8 @@ out = root/'out'
 sys.path[:0] = [str(root/x) for x in ('tools/diagnostics', 'examples')]
 from Decode import decode
 from Pulse import frames
+sys.path.insert(0,str(root/'tools'))
+from Optimize import inspect,profile
 
 with tempfile.TemporaryDirectory(dir=out, prefix='test space ') as folder:
     d = Path(folder)
@@ -41,14 +43,61 @@ with tempfile.TemporaryDirectory(dir=out, prefix='test space ') as folder:
             d/'packed.gt'], check=True)
     assert (d/'packed.gt').read_bytes() == (out/'10.gt').read_bytes()
     blob = bytearray((d/'packed.gt').read_bytes())
+    data.write_bytes(blob)
+    index,fps,sizes=inspect(data)
+    side=d/'10.bcp'
+    def make(index=index,start=sizes[0],cap=sum(sizes)):
+        return profile(index,fps,start,cap,dict(diagnostic=True))
+    check(20)  # missing
+    for invalid in (make()[:-1],make()+b'x',make(start=sizes[0]+1),
+                    make(cap=max(sizes)-1),make(start=sum(sizes)),make(index=bytes(1024))):
+        side.write_bytes(invalid)
+        check(20)
+    badplan=bytearray(make())
+    badplan[-1]^=1
+    side.write_bytes(badplan)
+    check(20)
+    side.write_bytes(make())
+    data.write_bytes(blob[:-1])
+    check(14)
+    data.write_bytes(blob + b'x')
+    check(14)
+    bad = blob.copy()
+    bad[40:44] = b'\xff'*4
+    data.write_bytes(bad)
+    check(14)
+    bad = blob.copy()
+    bad[1024:1040] = bytes(16)
+    data.write_bytes(bad)
+    check(19)
     blob[48] ^= 1  # CRC of frame 1
     data.write_bytes(blob)
-    check(14)
+    check(20)  # mismatched frame table
+    side.write_bytes(make(index=blob[:1024]))
+    check(14)  # matching plan cannot bypass the raw frame CRC
+    side.write_bytes(make())
     shutil.copy(out/'10.gt', data)
     check(0)
     header, rows = decode(d/'GDI-Live.bin')
     assert header['exitCode'] == 0 and len(rows) == 40
     assert all(r['completed'] for r in rows)
+    assert header['loadedBytes'] == len(blob) and header['preloadUs'] > 0
+    assert header['peakKiB'] and header['launcherExit'] == 0
+    assert header['animationUs'] and header['fps'] and header['blackWaitUs']
+    assert all(not r['ioStart'] and not r['bytes'] for r in rows)
+    # Address only this test worker's popup, without injecting global input.
+    user = ctypes.windll.user32
+    user.FindWindowW.restype = ctypes.c_void_p
+    with sp.Popen(cmd) as proc:
+        for attempt in range(150):
+            time.sleep(.01)
+            window = ctypes.c_void_p(user.FindWindowW('BootCanvasPlayer', 'BootCanvas'))
+            owner = ctypes.c_ulong()
+            if window and user.GetWindowThreadProcessId(window, ctypes.byref(owner)):
+                if f'child_pid={owner.value}' in (d/'GDI-Launcher.log').read_text().split():
+                    assert user.PostMessageW(window, 0x100, 27, 0)
+                    break
+        assert proc.wait(timeout=25) == 5
     print('Playback and conversion OK', header['returned'], 'us', flush=True)
     shutil.copy(out/'Stall.exe', worker)
     start = time.monotonic()

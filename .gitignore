@@ -8,6 +8,7 @@ __pycache__/
 *.lib
 *.pdb
 *.gt
+*.bcp
 *.bgr
 *.bin
 *.log
