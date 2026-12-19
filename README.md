@@ -108,4 +108,26 @@ See [ROADMAP.md](ROADMAP.md) for milestones and release criteria.
 - [Contributing](CONTRIBUTING.md) and [security](SECURITY.md) describe project rules.
 - Keep personal media, paths, logs and credentials out of version control.
 
+## Disclaimer
+
+BootCanvas is experimental software provided "as is", without warranty of any kind.
+
+Use this software at your own risk. Sign-in animations may behave differently depending on hardware, system configuration and Windows updates.
+
+Always maintain a working recovery option and test animations before enabling automatic playback.
+
+To the extent permitted by applicable law, the author and contributors disclaim liability for damages, data loss or system disruptions resulting from the use of this software.
+
+See the MIT License for the applicable license terms.
+
+## AI-Assisted Development
+
+BootCanvas is a human-directed, AI-assisted software project.
+
+AI tools, including ChatGPT and OpenAI Codex, have been used extensively for architecture planning, implementation, debugging, performance optimization, testing and documentation.
+
+Project requirements, design decisions, acceptance criteria and real-world validation are directed by the maintainer.
+
+AI assistance does not guarantee correctness, security or reliability. Contributions, independent reviews and constructive feedback are welcome.
+
 Licensed under the [MIT License](LICENSE).
