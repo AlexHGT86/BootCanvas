@@ -9,6 +9,16 @@ The project started as a personal desktop customization experiment. Its next goa
 > [!WARNING]
 > BootCanvas runs in the interactive user session, not during BIOS, UEFI, Windows bootloader or secure desktop startup. Explorer starts independently. A seamless transition, an early black screen and smooth playback are not guaranteed on every system. Preview before configuring any sign-in trigger. Never disable security features or change authentication to make an animation work.
 
+## Alpha Testers Wanted
+
+BootCanvas is looking for technically experienced Windows users interested in testing an experimental native sign-in animation engine.
+
+The goal is to evaluate playback performance, startup behavior and stability across different hardware configurations. Experience with PowerShell, Git and basic Windows troubleshooting is recommended.
+
+Successful and failed tests are equally valuable. Please report hardware specifications, Windows version, animation settings, measured FPS, loading times, buffer underflows and subjective playback behavior through GitHub Issues. Remove personal paths, usernames, credentials and other private information from diagnostics before sharing.
+
+Start with a manual preview. Automatic sign-in playback is optional and requires a working recovery option. BootCanvas is MIT-licensed and intended to remain free to use.
+
 ## Current status
 
 Phase 5D.1 playback development is complete. The current main branch contains the validated streaming engine; the existing v0.1.0-alpha tag remains a historical release. The project is still an alpha, not a general-purpose installer or a production-ready public release.
