@@ -78,7 +78,7 @@ python -B tools/diagnostics/Decode.py out/GDI-Live.bin
 
 The sample is an original expanding and contracting rectangle. The reference profile loads the entire compressed payload before playback and is intended for a local preview, not an optimized sign-in configuration. It rejects payloads above 512 MiB. The current player requires a matching profile file; a missing or invalid profile is rejected.
 
-For a portable compiler use `-Zig 'D:/tools/zig/zig.exe'`. Close other BootCanvas instances before previewing. Press Escape in the focused playback window to cancel. Some development tests deliberately exercise full-screen playback and the timeout; run them only in a controlled environment.
+For a portable compiler use `-Zig`. Close other BootCanvas instances before previewing. Press Escape in the focused playback window to cancel. Some development tests deliberately exercise full-screen playback and the timeout; run them only in a controlled environment.
 
 ## Create your own animation
 
